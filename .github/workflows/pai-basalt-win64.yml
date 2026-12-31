@@ -1,0 +1,120 @@
+name: pai-basalt-win64
+
+on:
+  push:
+    branches: [pai-main]
+  workflow_dispatch:
+    inputs:
+      models:
+        description: "Models to build ('all' or 'qwen35;gemma4')"
+        required: false
+        default: "all"
+        type: string
+      tag:
+        description: "Release tag label for archive packaging"
+        required: false
+        default: "pai-v0.12.0"
+        type: string
+      publish_release:
+        description: "Create or update a GitHub Release with the built Windows x64 zip"
+        required: false
+        default: true
+        type: boolean
+
+permissions:
+  contents: write
+  actions: read
+
+concurrency:
+  group: pai-basalt-win64-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CUDA_VERSION: "13.0.2"
+  TAG: ${{ inputs.tag || 'pai-v0.12.0' }}
+  MODELS: ${{ inputs.models || 'all' }}
+
+jobs:
+  converter-tests:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Install numpy
+        run: pip install numpy
+      - name: Run PAI-Basalt converter unit tests
+        env:
+          PYTHONPATH: tools/convert:tools
+        run: |
+          python3 -m unittest \
+            tools/convert/test_checkpoint_qwen35.py \
+            tools/convert/test_checkpoint_qwen35_formats.py \
+            tools/convert/test_checkpoint_gemma4.py \
+            tools/convert/test_checkpoint_gemma4_e4b.py \
+            tools/convert/test_checkpoint_gemma4_config.py \
+            tools/convert/test_pai_basalt.py
+
+  build-windows-x64-sm120:
+    needs: converter-tests
+    runs-on: windows-2022
+    timeout-minutes: 360
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - uses: ./.github/actions/toolchain
+        with:
+          cuda-version: ${{ env.CUDA_VERSION }}
+          cache-key: windows-2022-pai
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Configure (Blackwell sm_120, CUDA 13.0.2)
+        run: >
+          cmake -S . -B build -G Ninja
+          -DCMAKE_BUILD_TYPE=Release
+          -DBUILD_TESTING=OFF
+          -DBASALT_MODELS="${{ env.MODELS }}"
+          -DBASALT_PYTHON_ENV=OFF
+          -DBASALT_CUDA_RUNPATH=OFF
+          -DCMAKE_CUDA_ARCHITECTURES=120
+          -DCMAKE_C_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CXX_COMPILER_LAUNCHER=ccache
+          -DCMAKE_CUDA_COMPILER_LAUNCHER=ccache
+
+      - name: Build
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Package Windows x64 archive
+        run: python tools/package_release.py --tag "$TAG" --platform windows-x64 --out dist
+
+      - name: Upload Windows x64 sm_120 artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: pai-basalt-windows-x64-sm120
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 30
+
+      - name: Publish or update GitHub Release
+        if: ${{ github.event_name == 'push' || inputs.publish_release }}
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" dist/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "PAI-Basalt $TAG (Windows x64 Blackwell sm_120)" \
+              --notes "Native Blackwell sm_120 (CUDA $CUDA_VERSION) build of PAI-Basalt with Qwen3.5 (2B/4B/9B/27B), Gemma-4 (E2B/E4B/26B/31B + Audio/Vision/Video/PLE/MTP), and automatic 8 GB VRAM profile."
+          fi
