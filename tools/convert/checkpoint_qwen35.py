@@ -48,7 +48,8 @@ from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
 ARCH = "qwen35"
-TYPE_ID = {"F32": 0, "F16": 1, "Q8_0": 8, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
+TYPE_ID = {"F32": 0, "F16": 1, "Q4_0": 2, "Q8_0": 8, "IQ4_NL": 20, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
+EMBD_QUANT_FORM = {"bf16": "BF16", "q8_0": "Q8_0", "q4_0": "Q4_0", "iq4_nl": "IQ4_NL"}
 ROWS_PER_JOB = 1 << 22
 E4M3 = S.fp8_e4m3_table()
 E2M1 = np.array([0, .5, 1, 1.5, 2, 3, 4, 6, -0., -.5, -1, -1.5, -2, -3, -4, -6], np.float64)
@@ -104,7 +105,7 @@ class Tensor:
 
     def expected_bytes(self) -> int:
         n = int(np.prod(self.ne))
-        return {"F32": 4 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "NVFP4_PLANES": n // 64 * 36, "F8_E4M3": n}[self.type_name]
+        return {"F32": 4 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q4_0": n // 32 * 18, "IQ4_NL": n // 32 * 18, "NVFP4_PLANES": n // 64 * 36, "F8_E4M3": n}[self.type_name]
 
 
 class Plan:
@@ -131,7 +132,7 @@ class Plan:
         return {}
 
     def __init__(self, ck: C.Checkpoint, head: str | None = None, *, mtp_from: C.Checkpoint | None = None,
-                 no_checkpoint_mtp: bool = False):
+                 no_checkpoint_mtp: bool = False, embd_quant: str = "bf16"):
         tc = ck.text
         self.ck = ck
         self.mtp_from = mtp_from
@@ -242,6 +243,14 @@ class Plan:
             raise S.ConvertError("checkpoint tensors with no GGUF counterpart: " + ", ".join(unknown[:8]))
         # Tied word embeddings (Qwen3.5-2B / 4B): synthesize output.weight from BF16 embed_tokens.weight
         tied = tc.get("tie_word_embeddings", ck.config.get("tie_word_embeddings", False))
+        embd_form = EMBD_QUANT_FORM[embd_quant.lower()]
+        if embd_form != "BF16" and "token_embd.weight" in self.tensors:
+            te = self.tensors["token_embd.weight"]
+            if te.ne[0] % 32:
+                raise S.ConvertError(f"--embd-quant {embd_quant}: hidden_size {te.ne[0]} must be a multiple of 32")
+            te.form = embd_form
+            te.type_name = embd_form
+            te.type_id = TYPE_ID[embd_form]
         if tied and "output.weight" not in self.tensors and "token_embd.weight" in self.tensors:
             ek = "model.language_model.embed_tokens.weight"
             _, _, edt, eshape, _ = ck.t[ek]
@@ -639,7 +648,7 @@ def image_processor(ck: C.Checkpoint) -> dict:
                          "processor_config.json")
 
 
-def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
+def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str, quant: str = "bf16") -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's qwen3vl_merger layout)."""
     vc = ck.config["vision_config"]
     if vc.get("model_type") not in VISION_TYPES or vc.get("deepstack_visual_indexes"):
@@ -663,11 +672,18 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     if vc.get("hidden_act") != "gelu_pytorch_tanh" or int(vc["temporal_patch_size"]) != 2:
         raise S.ConvertError("config.json: the vision tower's activation or temporal patch differs from Qwen3-VL's")
 
+    qmode = quant.lower()
     def put(gname, src, ty):
         x = ck.values(src)
         if ty == "BF16":
-            u = x.astype(np.float32).view(np.uint32) >> 16
-            w.add_raw(gname, list(reversed(x.shape)), "BF16", u.astype("<u2").tobytes())
+            if qmode == "q8_0" and x.ndim == 2 and x.shape[-1] % 32 == 0:
+                import quant_codecs as QC
+                w.add_raw(gname, list(reversed(x.shape)), "Q8_0", QC.q8_0(np.ascontiguousarray(x, dtype=np.float32)))
+            elif qmode == "f16":
+                w.add_raw(gname, list(reversed(x.shape)), "F16", np.ascontiguousarray(x, dtype="<f2").tobytes())
+            else:
+                u = x.astype(np.float32).view(np.uint32) >> 16
+                w.add_raw(gname, list(reversed(x.shape)), "BF16", u.astype("<u2").tobytes())
         else:
             a = np.ascontiguousarray(x, dtype="<f4")
             w.add_raw(gname, list(reversed(a.shape)), "F32", a.tobytes())
@@ -882,9 +898,12 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
     try:
         ck = C.Checkpoint(a.checkpoint)
         mtp_from = C.Checkpoint(a.mtp_from, mtp_only=True) if getattr(a, "mtp_from", None) else None
+        embd_q = getattr(a, "embd_quant", "bf16") or "bf16"
+        mm_q = getattr(a, "mmproj_quant", "bf16") or "bf16"
         if plan_cls is Plan:
             plan = plan_cls(ck, getattr(a, "head", None), mtp_from=mtp_from,
-                            no_checkpoint_mtp=bool(getattr(a, "no_checkpoint_mtp", False)))
+                            no_checkpoint_mtp=bool(getattr(a, "no_checkpoint_mtp", False)),
+                            embd_quant=embd_q)
         else:
             plan = plan_cls(ck, getattr(a, "head", None))
         bm = C.front_matter(ck.dir / "README.md").get("base_model")
@@ -908,8 +927,26 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
                 job.file(f"tokenizer/{p.name}", p)
             t = time.time()
             parts, names, scale_n = [], [], {}
+            def _stream_embd(info, chunk_rows=2048):
+                import quant_codecs as QC
+                src_ck = info.ck or plan.ck
+                path, off, dt, shape, _ = src_ck.t[info.src]
+                width, rows = int(info.ne[0]), int(info.ne[1])
+                qfn = {"Q8_0": QC.q8_0, "Q4_0": QC.q4_0, "IQ4_NL": QC.iq4_nl}[info.type_name]
+                step = max(1, min(rows, chunk_rows))
+                if dt == "BF16":
+                    mm = np.memmap(path, dtype="<u2", mode="r", offset=off, shape=(rows, width))
+                    for r in range(0, rows, step):
+                        yield qfn(S._bf16_to_f32(mm[r:r + step]))
+                else:
+                    mm = np.memmap(path, dtype="<f4", mode="r", offset=off, shape=(rows, width))
+                    for r in range(0, rows, step):
+                        yield qfn(np.ascontiguousarray(mm[r:r + step], dtype=np.float32))
+
             for n, info in plan.tensors.items():
-                if info.type_name in ("Q8_0", "NVFP4_PLANES", "F8_E4M3"):
+                if n == "token_embd.weight" and info.type_name in ("Q8_0", "Q4_0", "IQ4_NL"):
+                    parts.append(Stream(info.expected_bytes(), _stream_embd(info)))
+                elif info.type_name in ("Q8_0", "NVFP4_PLANES", "F8_E4M3"):
                     parts.append(Stream(info.expected_bytes(), plan.chunks(n, pool)))
                 else:
                     parts.append(plan.float_bytes(n))
@@ -925,7 +962,7 @@ def build(a, Job, fingerprint, die, plan_cls=Plan) -> None:
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
             job._report("gguf", w.entries[-1][2], time.time() - t)
             mp = pathlib.Path(tmp) / "mmproj.gguf"
-            mmproj(ck, mp, name)
+            mmproj(ck, mp, name, quant=mm_q)
             job.file("vision/mmproj", mp)
             tv = pathlib.Path(tmp) / "text_vocab.gguf"
             text_vocab(kv, tv)

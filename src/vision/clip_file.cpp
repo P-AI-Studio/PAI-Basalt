@@ -95,6 +95,7 @@ void ClipFile::release() {
     mapped_ = false;
     map_ = nullptr;
     tensors_.clear();
+    converted_bf16_.clear();
 }
 
 bool ClipFile::read(const core::FileRange& range, Metadata& kv, std::string& err) {
@@ -195,15 +196,25 @@ bool ClipFile::read(const core::FileRange& range, Metadata& kv, std::string& err
         r.name = t.name;
         r.type = t.type;
         r.ne = t.ne;
+        const bool is_q8 = (t.type == 8);
         const size_t esz = t.type == 0 ? 4 : (t.type == 1 || t.type == 30) ? 2 : 0;
-        if (esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
+        if (!is_q8 && esz == 0) return fail("tensor " + t.name + " has an unsupported type " + std::to_string(t.type));
         uint64_t elems = 1;
         for (int64_t d : r.ne) {
             if (d <= 0 || (uint64_t) d > UINT64_MAX / elems) return fail("tensor " + t.name + " has invalid dimensions");
             elems *= (uint64_t) d;
         }
-        if (elems > avail / esz) return fail("tensor " + t.name + " runs past the end of the file");
-        r.bytes = (size_t) (elems * esz);
+        uint64_t byte_len = 0;
+        if (is_q8) {
+            if (elems % 32 != 0) return fail("tensor " + t.name + " Q8_0 element count is not a multiple of 32");
+            const uint64_t blocks = elems / 32;
+            if (blocks > avail / 34) return fail("tensor " + t.name + " runs past the end of the file");
+            byte_len = blocks * 34;
+        } else {
+            if (elems > avail / esz) return fail("tensor " + t.name + " runs past the end of the file");
+            byte_len = elems * esz;
+        }
+        r.bytes = (size_t) byte_len;
         if (t.off > avail || (uint64_t) r.bytes > avail - t.off)
             return fail("tensor " + t.name + " runs past the end of the file");
         r.data = base + data0 + (size_t) t.off;
@@ -217,14 +228,87 @@ const TensorRef* ClipFile::find(const std::string& name) const {
     return it == tensors_.end() ? nullptr : &it->second;
 }
 
+namespace {
+
+inline float f16_bits_to_f32(uint16_t h) {
+    const uint32_t sign = (uint32_t) (h & 0x8000u) << 16;
+    const uint32_t exp = (h >> 10) & 0x1Fu;
+    const uint32_t mant = h & 0x03FFu;
+    uint32_t out = 0;
+    if (exp == 0) {
+        if (mant == 0) {
+            out = sign;
+        } else {
+            uint32_t m = mant;
+            int e = -14;
+            while ((m & 0x0400u) == 0) { m <<= 1; --e; }
+            m &= 0x03FFu;
+            out = sign | ((uint32_t) (e + 127) << 23) | (m << 13);
+        }
+    } else if (exp == 31) {
+        out = sign | 0x7F800000u | (mant << 13);
+    } else {
+        out = sign | ((exp + 112u) << 23) | (mant << 13);
+    }
+    float f = 0.f;
+    std::memcpy(&f, &out, sizeof(f));
+    return f;
+}
+
+inline uint16_t f32_to_bf16_rne(float f) {
+    uint32_t u = 0;
+    std::memcpy(&u, &f, sizeof(u));
+    if ((u & 0x7FFFFFFFu) > 0x7F800000u) return (uint16_t) ((u >> 16) | 0x0040u);   // NaN
+    const uint32_t lsb = (u >> 16) & 1u;
+    return (uint16_t) ((u + 0x7FFFu + lsb) >> 16);
+}
+
+}  // namespace
+
 const TensorRef* ClipFile::need(const std::string& name, uint32_t type, int64_t elems, std::string& err) const {
     const TensorRef* t = find(name);
     if (!t) { err = "the projector has no tensor " + name; return nullptr; }
-    if (t->type != type || t->elems() != elems) {
+    if (t->elems() != elems) {
         err = "tensor " + name + " has an unexpected type or size";
         return nullptr;
     }
-    return t;
+    if (t->type == type) return t;
+    if (type == 30 && (t->type == 8 || t->type == 1)) {
+        std::lock_guard<std::mutex> lk(conv_mu_);
+        auto it = converted_bf16_.find(name);
+        if (it != converted_bf16_.end()) return &it->second->ref;
+        auto cv = std::make_unique<ConvertedTensor>();
+        cv->buf.resize((size_t) elems);
+        const auto* src = static_cast<const uint8_t*>(t->data);
+        if (t->type == 1) {
+            for (int64_t i = 0; i < elems; ++i) {
+                uint16_t h = 0;
+                std::memcpy(&h, src + (size_t) i * 2, 2);
+                cv->buf[(size_t) i] = f32_to_bf16_rne(f16_bits_to_f32(h));
+            }
+        } else {   // Q8_0 (type 8): 34 bytes per 32 elements
+            const int64_t nb = elems / 32;
+            for (int64_t b = 0; b < nb; ++b) {
+                const uint8_t* blk = src + (size_t) b * 34;
+                uint16_t d_bits = 0;
+                std::memcpy(&d_bits, blk, 2);
+                const float d = f16_bits_to_f32(d_bits);
+                const auto* qs = reinterpret_cast<const int8_t*>(blk + 2);
+                for (int j = 0; j < 32; ++j)
+                    cv->buf[(size_t) b * 32 + (size_t) j] = f32_to_bf16_rne(d * (float) qs[j]);
+            }
+        }
+        cv->ref.name = t->name;
+        cv->ref.type = 30;
+        cv->ref.ne = t->ne;
+        cv->ref.data = cv->buf.data();
+        cv->ref.bytes = cv->buf.size() * 2;
+        const TensorRef* out = &cv->ref;
+        converted_bf16_.emplace(name, std::move(cv));
+        return out;
+    }
+    err = "tensor " + name + " has an unexpected type or size";
+    return nullptr;
 }
 
 }  // namespace basalt::vision

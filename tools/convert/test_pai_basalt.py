@@ -343,3 +343,99 @@ class PaiBasaltGemma4E2BTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestQuantizedEmbeddingsAndMmproj(unittest.TestCase):
+    def test_q4_0_roundtrip_matches_ggml_layout(self):
+        import numpy as np
+        import quant_codecs as QC
+        rng = np.random.default_rng(42)
+        x = rng.normal(0.0, 0.5, size=(4, 64)).astype(np.float32)
+        raw = QC.q4_0(x)
+        self.assertEqual(len(raw), 4 * (64 // 32) * 18)
+        out = np.empty_like(x).reshape(-1, 32)
+        buf = np.frombuffer(raw, dtype=np.uint8).reshape(-1, 18)
+        for b in range(buf.shape[0]):
+            d = float(buf[b, :2].view("<f2")[0])
+            qs = buf[b, 2:]
+            for j in range(16):
+                out[b, j] = d * float((int(qs[j]) & 0x0F) - 8)
+                out[b, j + 16] = d * float((int(qs[j]) >> 4) - 8)
+        err = np.abs(out.reshape(x.shape) - x).mean()
+        self.assertLess(err, 0.08)
+
+    def test_convert_args_new_quant_flags(self):
+        import sys, tempfile, pathlib
+        from unittest import mock
+        import convert_args
+        with tempfile.TemporaryDirectory() as td:
+            with mock.patch.object(sys, "argv", [
+                "convert.py", "--checkpoint", td, "--out", str(pathlib.Path(td) / "out.basalt"),
+                "--embd-quant", "q8_0", "--ple-quant", "iq4_nl", "--mmproj-quant", "q8_0",
+            ]):
+                _, a = convert_args.parse_args("test")
+            self.assertEqual(a.embd_quant, "q8_0")
+            self.assertEqual(a.ple_quant, "iq4_nl")
+            self.assertEqual(a.mmproj_quant, "q8_0")
+            with mock.patch.object(sys, "argv", [
+                "convert.py", "--checkpoint", td, "--out", str(pathlib.Path(td) / "out.basalt"),
+                "--embd-quant", "q4_0", "--ple-quant", "q4_0", "--mmproj-quant", "f16",
+            ]):
+                _, a2 = convert_args.parse_args("test")
+            self.assertEqual(a2.embd_quant, "q4_0")
+            self.assertEqual(a2.ple_quant, "q4_0")
+            self.assertEqual(a2.mmproj_quant, "f16")
+
+    def test_gemma4_plan_quantized_embd_and_ple(self):
+        import tempfile, pathlib
+        import checkpoint as C
+        import checkpoint_gemma4 as G
+        import test_checkpoint_gemma4_e4b as T
+        with tempfile.TemporaryDirectory() as td:
+            d = pathlib.Path(td)
+            T.write_e4b(d)
+            ck = C.Checkpoint(d)
+            p_gold = G.Plan(ck, None, mlp_nvfp4=False, embd_quant="q8_0", ple_quant="iq4_nl")
+            self.assertEqual(p_gold.tensors["token_embd.weight"].type_id, 8)
+            self.assertEqual(p_gold.tensors["per_layer_token_embd.weight"].type_id, 20)
+            p_q4 = G.Plan(ck, None, mlp_nvfp4=False, embd_quant="q4_0", ple_quant="q4_0")
+            self.assertEqual(p_q4.tensors["token_embd.weight"].type_id, 2)
+            self.assertEqual(p_q4.tensors["per_layer_token_embd.weight"].type_id, 2)
+            for p_obj in (p_gold, p_q4):
+                for tname in ("token_embd.weight", "per_layer_token_embd.weight"):
+                    got = b"".join(p_obj.quant_table_chunks(tname, chunk_rows=3))
+                    self.assertEqual(len(got), p_obj.tensors[tname].expected_bytes())
+
+    def test_gemma4_mmproj_bf16_f16_q8_0(self):
+        import tempfile, pathlib
+        import checkpoint as C
+        import checkpoint_gemma4_mm as M
+        import test_checkpoint_gemma4_e4b as T
+        from gguf_reader import GGUFFile
+        with tempfile.TemporaryDirectory() as td:
+            dv = pathlib.Path(td) / "vis"
+            da = pathlib.Path(td) / "aud"
+            dv.mkdir()
+            da.mkdir()
+            T.write_e4b_vision(dv)
+            T.write_e4b_audio(da)
+            ck_v = C.Checkpoint(dv)
+            ck_a = C.Checkpoint(da)
+            for qmode, want_type in (("bf16", "BF16"), ("f16", "F16"), ("q8_0", "Q8_0")):
+                vp = dv / f"vis_{qmode}.gguf"
+                ap = da / f"aud_{qmode}.gguf"
+                M.mmproj(ck_v, vp, "Gemma4", quant=qmode)
+                M.audio_mmproj(ck_a, ap, "Gemma4", quant=qmode)
+                vmap = {t.name: t.type_name for t in GGUFFile(vp).tensors}
+                amap = {t.name: t.type_name for t in GGUFFile(ap).tensors}
+                # Strict K % 32 == 0 guard: in the tiny fixture VH=8 (not %32), AH=16 (not %32), AFF=32 (%32)
+                self.assertEqual(vmap["v.blk.0.attn_q.weight"], "BF16" if qmode == "q8_0" else want_type)
+                self.assertEqual(vmap["v.patch_embd.weight"], "F32")
+                self.assertEqual(vmap["v.position_embd.weight"], "F32")
+                self.assertEqual(vmap["v.blk.0.ln1.weight"], "F32")
+                self.assertEqual(amap["a.blk.0.ffn_down.weight"], want_type)
+                self.assertEqual(amap["a.blk.0.ffn_up.weight"], "BF16" if qmode == "q8_0" else want_type)
+                self.assertEqual(amap["a.conv1d.0.weight"], "F32")
+                self.assertEqual(amap["a.blk.0.conv_dw.weight"], "F32")
+                self.assertEqual(amap["a.pre_encode.out.bias"], "F32")
+                self.assertEqual(amap["a.blk.0.ffn_norm.weight"], "F32")

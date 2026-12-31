@@ -121,7 +121,9 @@ struct Geometry {
 
 struct Weights {
     std::vector<Layer> layers;
-    const uint16_t* embd = nullptr;     ///< bf16 [n_vocab][n_embd], device-visible (may be mapped host memory)
+    const void* embd = nullptr;         ///< [n_vocab][n_embd] (BF16, Q8_0, Q4_0, or IQ4_NL), device-visible
+    int embd_type = 30;                 ///< ggml type id of embd (default BF16=30)
+    size_t embd_row_bytes = 0;          ///< bytes per vocab row (0 -> n_embd * 2)
     const float* out_norm = nullptr;
     Linear head;
     Mtp mtp;

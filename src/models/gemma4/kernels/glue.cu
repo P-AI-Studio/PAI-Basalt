@@ -60,14 +60,47 @@ __device__ __forceinline__ float gelu_tanh(float x) {
     return 0.5f * x * (1.0f + tanhf(0.7978845608028654f * (x + 0.044715f * x * x * x)));
 }
 
-__global__ void __launch_bounds__(kThreads) embed_kernel(const uint16_t* table, const int32_t* __restrict__ tokens, int width,
-                                                          float scale, float* __restrict__ out) {
+__device__ __constant__ int8_t kIq4NlTable[16] = {
+    -127, -104, -83, -65, -49, -35, -22, -10, 1, 13, 25, 38, 53, 69, 89, 113
+};
+
+__host__ __device__ __forceinline__ size_t table_row_bytes(int table_type, int64_t width) {
+    switch (table_type) {
+        case 8:  return (size_t) (width / 32) * 34;   // Q8_0
+        case 2:  return (size_t) (width / 32) * 18;   // Q4_0
+        case 20: return (size_t) (width / 32) * 18;   // IQ4_NL
+        default: return (size_t) width * 2;           // BF16 (30)
+    }
+}
+
+__device__ __forceinline__ float load_table_elem(int table_type, const uint8_t* row, int64_t idx) {
+    if (table_type == 30) {
+        const uint16_t bits = reinterpret_cast<const uint16_t*>(row)[idx];
+        return __uint_as_float((uint32_t) bits << 16);
+    }
+    const int64_t b = idx >> 5;
+    const int j = (int) (idx & 31);
+    if (table_type == 8) {
+        const uint8_t* blk = row + (size_t) b * 34;
+        const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+        return d * (float) reinterpret_cast<const int8_t*>(blk + 2)[j];
+    }
+    const uint8_t* blk = row + (size_t) b * 18;
+    const float d = __half2float(__ushort_as_half(*reinterpret_cast<const uint16_t*>(blk)));
+    const uint8_t packed = blk[2 + (j & 15)];
+    const int nib = (j < 16) ? (packed & 0x0F) : (packed >> 4);
+    if (table_type == 20) return d * (float) kIq4NlTable[nib];
+    return d * (float) (nib - 8);   // Q4_0 (type 2)
+}
+
+__global__ void __launch_bounds__(kThreads) embed_kernel(const uint8_t* table, const int32_t* __restrict__ tokens, int width,
+                                                          int table_type, float scale, float* __restrict__ out) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int r = blockIdx.x;
-    const uint16_t* row = table + (size_t) tokens[r] * width;
+    const uint8_t* row = table + (size_t) tokens[r] * table_row_bytes(table_type, width);
     for (int i = threadIdx.x; i < width; i += kThreads)
-        out[(size_t) r * width + i] = __uint_as_float((uint32_t) row[i] << 16) * scale;
+        out[(size_t) r * width + i] = load_table_elem(table_type, row, i) * scale;
 }
 
 __global__ void __launch_bounds__(kThreads) add_norm_kernel(float* __restrict__ x, const float* __restrict__ y,
@@ -278,15 +311,16 @@ constexpr int kRingThreads = 256;
 
 // grid (layer, row): the layer's `width` values of the row's context projection normed (a row of the layer's own norm), the
 // token table's values added, both scaled; each thread's values are its own, the sum is the block's in a fixed order.
-__global__ void __launch_bounds__(kThreads) ple_combine_kernel(float* __restrict__ ctx, const uint16_t* table,
+__global__ void __launch_bounds__(kThreads) ple_combine_kernel(float* __restrict__ ctx, const uint8_t* table,
                                                                 const int32_t* __restrict__ tokens, const float* __restrict__ w,
-                                                                float proj_scale, float tok_scale, float eps, int n_layers, int width) {
+                                                                float proj_scale, float tok_scale, float eps, int n_layers, int width,
+                                                                int table_type) {
     bk::pdl_wait();
     bk::pdl_launch_dependents();
     const int l = blockIdx.x, r = blockIdx.y;
     const int64_t at = (int64_t) l * width, row = (int64_t) n_layers * width;
     float* seg = ctx + (size_t) r * row + at;
-    const uint16_t* tok = table + (size_t) tokens[r] * row + at;
+    const uint8_t* tok_row = table + (size_t) tokens[r] * table_row_bytes(table_type, row);
     float ss = 0.f;
     for (int i = threadIdx.x; i < width; i += kThreads) {
         const float v = seg[i] * proj_scale;
@@ -295,7 +329,7 @@ __global__ void __launch_bounds__(kThreads) ple_combine_kernel(float* __restrict
     const float inv = 1.0f / sqrtf(block_sum(ss) / (float) width + eps);
     for (int i = threadIdx.x; i < width; i += kThreads) {
         const float c = seg[i] * proj_scale * inv * w[i];
-        const float t = __uint_as_float((uint32_t) tok[i] << 16) * tok_scale;
+        const float t = load_table_elem(table_type, tok_row, at + i) * tok_scale;
         seg[i] = (c + t) * 0.70710678118654752f;
     }
 }
@@ -370,9 +404,10 @@ __global__ void __launch_bounds__(kMergeThreads) moe_merge_kernel(const int32_t*
 
 }  // namespace
 
-void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream) {
+void embed_rows(const void* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream, int table_type) {
     if (rows <= 0) return;
-    bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, table, tokens, width, scale, out);
+    bk::launch_pdl(embed_kernel, dim3((unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream,
+                   static_cast<const uint8_t*>(table), tokens, width, table_type, scale, out);
     check("embed_rows");
 }
 
@@ -439,11 +474,11 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream) {
     check("ffn_end");
 }
 
-void ple_combine(float* ctx, const uint16_t* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
-                 float eps, int rows, int n_layers, int width, void* stream) {
+void ple_combine(float* ctx, const void* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
+                 float eps, int rows, int n_layers, int width, void* stream, int table_type) {
     if (rows <= 0) return;
     bk::launch_pdl(ple_combine_kernel, dim3((unsigned) n_layers, (unsigned) rows), dim3(kThreads), 0, (cudaStream_t) stream, ctx,
-                   table, tokens, w, proj_scale, tok_scale, eps, n_layers, width);
+                   static_cast<const uint8_t*>(table), tokens, w, proj_scale, tok_scale, eps, n_layers, width, table_type);
     check("ple_combine");
 }
 

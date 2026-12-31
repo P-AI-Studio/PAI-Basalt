@@ -460,3 +460,25 @@ def q6_k(x: np.ndarray, chunk: int = 512) -> bytes:
             out[i:i + n, 192:208] = sc.astype(np.int8).view(np.uint8)
             out[i:i + n, 208:210] = d16.view(np.uint8).reshape(n, 2)
     return out.tobytes()
+
+
+def q4_0(x: np.ndarray) -> bytes:
+    """Float array (last axis a multiple of 32) -> ggml Q4_0 blocks (18 bytes per 32 values)."""
+    a = np.ascontiguousarray(x, dtype=np.float32)
+    if a.size == 0:
+        return b""
+    if a.shape[-1] % 32 != 0:
+        raise ValueError(f"q4_0: last dimension {a.shape[-1]} is not a multiple of 32")
+    blocks = a.reshape(-1, 32)
+    n_blk = blocks.shape[0]
+    idx = np.argmax(np.abs(blocks), axis=1)
+    max_signed = blocks[np.arange(n_blk), idx]
+    d = max_signed / np.float32(-8.0)
+    inv_d = np.where(d != 0.0, np.float32(1.0) / d, np.float32(0.0))
+    q = np.trunc(blocks * inv_d[:, None] + np.float32(8.5))
+    q = np.clip(q, 0, 15).astype(np.uint8)
+    packed = (q[:, :16] | (q[:, 16:] << np.uint8(4)))
+    out = np.empty((n_blk, 18), dtype=np.uint8)
+    out[:, :2] = d.astype("<f2").view(np.uint8).reshape(n_blk, 2)
+    out[:, 2:] = packed
+    return out.tobytes()

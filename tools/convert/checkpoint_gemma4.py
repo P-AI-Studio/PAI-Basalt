@@ -61,7 +61,8 @@ sys.path.insert(0, str(HERE.parent))
 from gguf_writer import GGUFWriter  # noqa: E402
 from model_file import TENSOR_ALIGN, Stream  # noqa: E402
 
-TYPE_ID = {"F32": 0, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
+TYPE_ID = {"F32": 0, "Q4_0": 2, "Q8_0": 8, "IQ4_NL": 20, "BF16": 30, "NVFP4": 40, "F8_E4M3": 44, "NVFP4_PLANES": 45}
+QUANT_FORM = {"bf16": "BF16", "q8_0": "Q8_0", "q4_0": "Q4_0", "iq4_nl": "IQ4_NL"}
 NVFP4 = 40
 MXFP8 = 46
 ROWS_PER_JOB = 4096
@@ -89,13 +90,13 @@ class Tensor:
 
     def expected_bytes(self) -> int:
         n = int(np.prod(self.ne))
-        return {"F32": 4 * n, "BF16": 2 * n, "F8_E4M3": n, "NVFP4_PLANES": n // 64 * 36}[self.form]
+        return {"F32": 4 * n, "BF16": 2 * n, "Q8_0": n // 32 * 34, "Q4_0": n // 32 * 18, "IQ4_NL": n // 32 * 18, "F8_E4M3": n, "NVFP4_PLANES": n // 64 * 36}[self.form]
 
 # ------------------------------------------------------------------ the dense tensors
 class Plan:
     """The pack's `gguf` tensors: the language model's, then the drafter's."""
 
-    def __init__(self, ck: C.Checkpoint, drafter: C.Checkpoint | None, mlp_nvfp4: bool = False):
+    def __init__(self, ck: C.Checkpoint, drafter: C.Checkpoint | None, mlp_nvfp4: bool = False, embd_quant: str = "bf16", ple_quant: str = "bf16"):
         tc = ck.text
         self.ck, self.dr = ck, drafter
         mt = ck.config.get("model_type")
@@ -139,13 +140,19 @@ class Plan:
         self.tensors: dict[str, Tensor] = {}
         self.unread: set[str] = set()   # checkpoint tensors the pack leaves out: a sharing layer's key and value weights
         P = TEXT
-        self._f32("token_embd.weight", P + "embed_tokens.weight", [self.h, self.n_vocab], form="BF16")
+        self.embd_form = QUANT_FORM[embd_quant.lower()]
+        self.ple_form = QUANT_FORM[ple_quant.lower()]
+        if self.embd_form != "BF16" and self.h % 32:
+            raise S.ConvertError(f"--embd-quant {embd_quant}: hidden_size {self.h} must be a multiple of 32")
+        self._f32("token_embd.weight", P + "embed_tokens.weight", [self.h, self.n_vocab], form=self.embd_form)
         head_src = P + "embed_tokens.weight" if self.tied else "lm_head.weight"
         self._f8("output.weight", head_src, [self.h, self.n_vocab], per_row=True)
         self._f32("output_norm.weight", P + "norm.weight", [self.h])
         if self.n_ple:
             w = self.n_layers * self.n_ple
-            self._f32("per_layer_token_embd.weight", P + "embed_tokens_per_layer.weight", [w, self.n_vocab], form="BF16")
+            if self.ple_form != "BF16" and w % 32:
+                raise S.ConvertError(f"--ple-quant {ple_quant}: per-layer width {w} must be a multiple of 32")
+            self._f32("per_layer_token_embd.weight", P + "embed_tokens_per_layer.weight", [w, self.n_vocab], form=self.ple_form)
             self._f8("per_layer_model_proj.weight", P + "per_layer_model_projection.weight", [self.h, w])
             self._f32("per_layer_proj_norm.weight", P + "per_layer_projection_norm.weight", [self.n_ple])
         for l in range(self.n_layers):
@@ -330,6 +337,31 @@ class Plan:
                     raise S.ConvertError(f"{name} has a non-finite value")
                 yield raw
                 remaining -= n
+
+    def quant_table_chunks(self, name, chunk_rows: int = 2048):
+        """Stream and quantize a BF16/F32 embedding or PLE table in row chunks (Q8_0, Q4_0, or IQ4_NL)."""
+        import quant_codecs as QC
+        t = self.tensors[name]
+        ck = t.extra.get("ck", self.ck)
+        path, off, dt, shape, _ = ck.t[t.src]
+        width, rows = int(t.ne[0]), int(t.ne[1])
+        qfn = {"Q8_0": QC.q8_0, "Q4_0": QC.q4_0, "IQ4_NL": QC.iq4_nl}[t.form]
+        step = max(1, min(rows, chunk_rows))
+        if dt == "BF16":
+            mm = np.memmap(path, dtype="<u2", mode="r", offset=off, shape=(rows, width))
+            for r in range(0, rows, step):
+                u16 = mm[r:r + step]
+                if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+                    raise S.ConvertError(f"{name} has a non-finite value")
+                f32 = S._bf16_to_f32(u16)
+                yield qfn(f32)
+        else:
+            mm = np.memmap(path, dtype="<f4", mode="r", offset=off, shape=(rows, width))
+            for r in range(0, rows, step):
+                f32 = np.ascontiguousarray(mm[r:r + step], dtype=np.float32)
+                if not np.isfinite(f32).all():
+                    raise S.ConvertError(f"{name} has a non-finite value")
+                yield qfn(f32)
 
     def chunks(self, name, pool, depth: int = 32):
         """An F8 matrix's codes, padded, in row chunks; an NVFP4 matrix's code plane in row chunks, then its scale plane."""
@@ -672,7 +704,10 @@ def build(a, Job, fingerprint, die) -> None:
     try:
         ck = C.Checkpoint(a.checkpoint, single=(pathlib.Path(a.checkpoint) / "model.safetensors").is_file())
         dr = C.Checkpoint(a.drafter, single=True) if a.drafter else None
-        plan = Plan(ck, dr, a.mlp_nvfp4)
+        embd_q = getattr(a, "embd_quant", "bf16") or "bf16"
+        ple_q = getattr(a, "ple_quant", "bf16") or "bf16"
+        mm_q = getattr(a, "mmproj_quant", "bf16") or "bf16"
+        plan = Plan(ck, dr, a.mlp_nvfp4, embd_quant=embd_q, ple_quant=ple_q)
         experts = Experts(ck, frozenset(parse_layers(a.experts_mxfp8))) if plan.moe else None
         name = a.name or "Gemma 4"
         kv = model_kv(ck, dr, name)
@@ -704,6 +739,8 @@ def build(a, Job, fingerprint, die) -> None:
             for n, info in plan.tensors.items():
                 if info.form in ("F8_E4M3", "NVFP4_PLANES"):
                     parts.append(Stream(info.expected_bytes(), plan.chunks(n, pool)))
+                elif info.form in ("Q8_0", "Q4_0", "IQ4_NL") and info.how == "id":
+                    parts.append(Stream(info.expected_bytes(), plan.quant_table_chunks(n)))
                 elif info.form == "BF16" and info.how == "id" and info.extra.get("ck", plan.ck).t[info.src][2] == "BF16":
                     parts.append(Stream(info.expected_bytes(), plan.bf16_chunks(n)))
                 else:
@@ -714,11 +751,11 @@ def build(a, Job, fingerprint, die) -> None:
             job._report("gguf", w.entries[-1][2], time.time() - t)
             if vision:
                 mp = pathlib.Path(tmp) / "mmproj.gguf"
-                mmproj(ck, mp, name)
+                mmproj(ck, mp, name, quant=mm_q)
                 job.file("vision/mmproj", mp)
             if audio:
                 ap = pathlib.Path(tmp) / "audio_mmproj.gguf"
-                audio_mmproj(ck, ap, name)
+                audio_mmproj(ck, ap, name, quant=mm_q)
                 job.file("audio/mmproj", ap)
             tens = {}
             for n, off in zip(names, offs):

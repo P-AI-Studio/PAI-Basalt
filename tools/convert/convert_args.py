@@ -132,6 +132,12 @@ def parse_args(description):
                          "(default) or to NVFP4")
     ap.add_argument("--mlp-nvfp4", action="store_true",
                     help="with a gemma4 --checkpoint: the MLP's projections as NVFP4 (the attention's stay FP8)")
+    ap.add_argument("--embd-quant", choices=("bf16", "q8_0", "q4_0", "iq4_nl"), default="bf16",
+                    help="with a gemma4 or qwen35 --checkpoint: token_embd.weight format (default: bf16)")
+    ap.add_argument("--ple-quant", choices=("bf16", "q8_0", "q4_0", "iq4_nl"), default="bf16",
+                    help="with a gemma4 --checkpoint: per_layer_token_embd.weight format (default: bf16)")
+    ap.add_argument("--mmproj-quant", choices=("bf16", "f16", "q8_0"), default="bf16",
+                    help="with a gemma4 or qwen35 --checkpoint: vision/audio mmproj linear weights format (default: bf16)")
     ap.add_argument("--force", action="store_true", help="overwrite --out")
     ap.add_argument("--dry-run", action="store_true",
                     help="with --gguf (except inkling2): print every section's offset and size without writing the output pack")

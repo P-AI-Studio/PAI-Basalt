@@ -206,8 +206,12 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     const int H = g.n_embd;
     // Allocate the token embedding before plan_cards() so any VRAM fallback (e.g. under WSL2's ~1 GiB pinned
     // budget) is already reflected in card 0's live free VRAM when split/peer room is measured.
-    const TensorInfo* te = need(gg, "token_embd.weight", kTypeBf16, (int64_t) H * g.n_vocab, err);
-    if (!te) return false;
+    const TensorInfo* te = gg.find("token_embd.weight");
+    if (!te || te->elements() != (int64_t) H * g.n_vocab ||
+        (te->type != kTypeBf16 && te->type != kTypeQ8_0 && te->type != kTypeQ4_0 && te->type != kTypeIq4Nl)) {
+        err = "qwen35: token_embd.weight is missing or not BF16, Q8_0, Q4_0, or IQ4_NL";
+        return false;
+    }
     const uint64_t embd_bytes = tensor_payload_bytes(*te);
     core::LoadItem embd_it;
     embd_it.file = plan_file_;
@@ -231,7 +235,9 @@ bool Loaded::plan_load(const model::LoadRequest& req, core::LoadPlan& reads, std
     embd_ = embd.host;
     embd_dev_id_ = embd.device;
     plan_.add(embd_it);   // (the token embedding is never the prompt stage's)
-    w.embd = static_cast<const uint16_t*>(embd.dev);
+    w.embd = embd.dev;
+    w.embd_type = (int) te->type;
+    w.embd_row_bytes = (size_t) (embd_bytes / (uint64_t) g.n_vocab);
     if (req.gpus.cards.size() > 1 && !plan_cards(gg, g, o, bd_meta, req, err)) return false;
     stage_file_ = stage_plan_.file(path);
     // a layer split's later layers sit on the cards that hold them; two cards stay on the second card alone

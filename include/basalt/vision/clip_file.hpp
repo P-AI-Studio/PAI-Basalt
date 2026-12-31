@@ -6,6 +6,8 @@
 
 #include <cstdint>
 #include <map>
+#include <memory>
+#include <mutex>
 #include <string>
 #include <vector>
 
@@ -13,7 +15,7 @@ namespace basalt::vision {
 
 struct TensorRef {
     std::string name;
-    uint32_t type = 0;               ///< ggml type id: 0 F32, 1 F16, 30 BF16
+    uint32_t type = 0;               ///< ggml type id: 0 F32, 1 F16, 8 Q8_0, 30 BF16
     std::vector<int64_t> ne;         ///< ggml order: ne[0] is the contiguous axis
     const void* data = nullptr;
     size_t bytes = 0;
@@ -55,6 +57,12 @@ private:
     bool mapped_ = false;   ///< `map_` is a file mapping (else allocated memory the file was read into)
     size_t size_ = 0;
     std::map<std::string, TensorRef> tensors_;
+    struct ConvertedTensor {
+        std::vector<uint16_t> buf;
+        TensorRef ref;
+    };
+    mutable std::mutex conv_mu_;
+    mutable std::map<std::string, std::unique_ptr<ConvertedTensor>> converted_bf16_;
 };
 
 }  // namespace basalt::vision

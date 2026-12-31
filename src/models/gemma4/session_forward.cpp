@@ -127,7 +127,7 @@ void Session::body(int rows, int head, int64_t full_keys, float* logits, float* 
     const int32_t* tok = x.io;
     const int32_t* pos = x.io + x.R;
     bk::PdlScope pdl(true, true);
-    embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_);
+    embed_rows(m_.embedding(), tok, rows, E, g_.embed_scale, x.x, stream_, m_.embedding_type());
     if (g_.n_ple > 0) ple_inputs(rows);
     wg::norm_pack(x.x, m_.layer(0).attn_norm, g_.rms_eps, E, rows, x.act, nullptr, stream_);
     for (int l = 0; l < g_.n_layers; ++l) {   // a layer starts with its attention's input in x.act
@@ -249,7 +249,7 @@ void Session::ple_inputs(int rows) {
     c.n = 1;
     wg::gemm(c, x.act, rows, x.ws, stream_);
     ple_combine(x.ple, m_.ple_table(), x.io, m_.ple_proj_norm(), 1.f / std::sqrt((float) E), g_.ple_scale, g_.rms_eps, rows,
-                g_.n_layers, g_.n_ple, stream_);
+                g_.n_layers, g_.n_ple, stream_, m_.ple_type());
 }
 
 // Layer l's per-layer input once its feed-forward's residual is in x.x: the gate of the residual, its GELU times the
@@ -291,7 +291,7 @@ void Session::draft_chain(int n) {
     greedy.greedy = true;
     greedy.temperature = 0.f;
     for (int j = 0; j < n; ++j) {
-        embed_rows(m_.embedding(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_);
+        embed_rows(m_.embedding(), ds_.io + 2 + j, 1, E, g_.embed_scale, ds_.in, stream_, m_.embedding_type());
         dproduct(dw.pre, ds_.in, 2 * E, ds_.hs);
         for (const DrafterLayer& w : dw.layers) {
             const int64_t qd = (int64_t) w.sh.n_head * w.sh.hd;

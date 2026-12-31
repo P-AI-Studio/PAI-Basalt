@@ -157,7 +157,7 @@ bool native_grouped_set_dependents(bool on) {
 bool iq_old_kernels() { return g_old_kernels; }
 
 bool iq_supported(int t) noexcept { return is_iq(t); }
-bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 14 || t == 30; }   // Q6_K: the embedding and the expert gate/up
+bool embed_type_supported(int t) noexcept { return is_iq(t) || t == 2 || t == 8 || t == 14 || t == 20 || t == 30; }   // Q4_0/Q8_0/IQ4_NL/Q6_K/BF16 embeddings
 
 size_t iq_row_bytes(int t, int64_t n) noexcept {
     switch (t) {
@@ -178,6 +178,7 @@ size_t iq_row_bytes(int t, int64_t n) noexcept {
         case 14: return (size_t) (n / 256) * sizeof(block_q6_K);
         case 7: return (size_t) (n / 32) * sizeof(block_q5_1);
         case 6: return (size_t) (n / 32) * sizeof(block_q5_0);
+        case 2: return (size_t) (n / 32) * sizeof(block_q4_0);
         case 8: return (size_t) (n / 32) * sizeof(block_q8_0);
         case 39: return (size_t) (n / 32) * sizeof(block_mxfp4);
         case 40: return (size_t) (n / 64) * sizeof(block_nvfp4);

@@ -162,7 +162,7 @@ inline size_t key_plane_bytes(const LayerShape& sh, int rows, int64_t keys) {
 // ---- glue -------------------------------------------------------------------------------------------------------------
 
 /// out[r] = table[tokens[r]] * scale: BF16 rows of `width` (the table may be mapped host memory).
-void embed_rows(const uint16_t* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream);
+void embed_rows(const void* table, const int32_t* tokens, int rows, int width, float scale, float* out, void* stream, int table_type = 30);
 /// x[r] += rms(y[r]) * w (the post-sublayer norm and the residual).
 void add_norm(float* x, const float* y, const float* w, float eps, int rows, int width, void* stream);
 /// out[r][i] = gelu_tanh(g[r][i]) * u[r][i] for i < n, 0 for n <= i < ld (the padding the next product reads).
@@ -203,8 +203,8 @@ void ffn_end(const FfnEnd& f, int rows, int width, void* stream);
 /// embedding (a product of `per_layer_model_projection`), and becomes (rms(ctx * proj_scale) * w + table[token] * tok_scale)
 /// * 2^-0.5 per layer's `width` values: `table` BF16 rows of n_layers * width (the per-layer token table, mapped host
 /// memory), `w` [width]. The layer l's input is at ctx + row * n_layers * width + l * width.
-void ple_combine(float* ctx, const uint16_t* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
-                 float eps, int rows, int n_layers, int width, void* stream);
+void ple_combine(float* ctx, const void* table, const int32_t* tokens, const float* w, float proj_scale, float tok_scale,
+                 float eps, int rows, int n_layers, int width, void* stream, int table_type = 30);
 /// g[r][i] = gelu_tanh(g[r][i]) * in[r][i] for i < n (g rows `ld_g` apart, in rows `ld_in` apart): a layer's gate times its input.
 void ple_gate_mul(float* g, int64_t ld_g, const float* in, int64_t ld_in, int n, int rows, void* stream);
 

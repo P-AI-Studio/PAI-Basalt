@@ -35,6 +35,9 @@ namespace {
 constexpr uint64_t kGiB = 1ull << 30;
 constexpr uint64_t kMiB = 1ull << 20;
 constexpr int kTypeF32 = 0;
+constexpr int kTypeQ4_0 = 2;
+constexpr int kTypeQ8_0 = 8;
+constexpr int kTypeIq4Nl = 20;
 constexpr int kTypeBF16 = 30;
 constexpr int kTypeNvfp4 = 40;
 constexpr int kTypeF8 = 44;
@@ -301,11 +304,19 @@ bool Gemma4Model::mat(const std::string& name, int64_t rows, int64_t K, core::Lo
     return m.scale != nullptr;
 }
 
-bool Gemma4Model::bf16_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
-                             uint16_t*& host, uint16_t*& dev, std::string& err) {
+bool Gemma4Model::embed_table(const std::string& name, int64_t rows, int64_t width, const char* what, core::LoadPlan& reads, int file,
+                              void*& host, void*& dev, int& type_out, uint64_t& bytes_out, std::string& err) {
     const TensorRef* t = pack_.find(name);
-    if (!t || t->type != kTypeBF16 || t->bytes != (uint64_t) rows * width * 2) {
-        err = name + " is not BF16 [" + std::to_string(width) + "][" + std::to_string(rows) + "]";
+    auto expected_bytes = [&](int ty) -> uint64_t {
+        if (ty == kTypeBF16) return (uint64_t) rows * (uint64_t) width * 2;
+        if (width % 32 != 0) return 0;
+        if (ty == kTypeQ8_0) return (uint64_t) rows * (uint64_t) (width / 32) * 34;
+        if (ty == kTypeQ4_0 || ty == kTypeIq4Nl) return (uint64_t) rows * (uint64_t) (width / 32) * 18;
+        return 0;
+    };
+    const uint64_t want = t ? expected_bytes(t->type) : 0;
+    if (!t || want == 0 || t->bytes != want) {
+        err = name + " is not BF16/Q8_0/Q4_0/IQ4_NL [" + std::to_string(width) + "][" + std::to_string(rows) + "]";
         return false;
     }
     core::LoadItem it;
@@ -315,8 +326,10 @@ bool Gemma4Model::bf16_table(const std::string& name, int64_t rows, int64_t widt
     core::MappedTable table;
     if (!core::alloc_mapped_or_vram(t->bytes, it, "basalt gemma4", what, [&](uint64_t b) { return device_buf(b); }, table, err))
         return false;
-    host = static_cast<uint16_t*>(table.host);
-    dev = static_cast<uint16_t*>(table.dev);
+    host = table.host;
+    dev = table.dev;
+    type_out = t->type;
+    bytes_out = t->bytes;
     reads.add(it);
     return true;
 }
@@ -351,10 +364,10 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
 
     // the token embedding: BF16 rows in mapped host memory, gathered by the card (or in VRAM when host pinning fails,
     // e.g. under WSL2's ~1 GiB pinned budget); the per-layer embeddings' token table likewise
-    if (!bf16_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, err)) return fail(err);
+    if (!embed_table("token_embd.weight", V, E, "the token embedding", reads, file, embd_host_, embd_dev_, embd_type_, embd_bytes_, err)) return fail(err);
     if (g.n_ple > 0) {
         const int64_t W = (int64_t) g.n_layers * g.n_ple;
-        if (!bf16_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_, err) ||
+        if (!embed_table("per_layer_token_embd.weight", V, W, "the per-layer token embedding", reads, file, ple_host_, ple_dev_, ple_type_, ple_bytes_, err) ||
             !mat("per_layer_model_proj", W, E, reads, file, ple_proj_, err) ||
             !(ple_norm_ = small("per_layer_proj_norm.weight", (uint64_t) g.n_ple, reads, file, err)))
             return fail(err);
@@ -566,11 +579,11 @@ model::Result Gemma4Model::plan(const model::LoadRequest& req, core::LoadPlan& r
     basalt::log::info("basalt gemma4", "weights: projections and head %.2f GiB (%s)%s, embedding %.2f GiB in %s; context "
                       "%lld x %llu sessions, %s KV",
                       (double) weight_bytes_ / (double) kGiB, mlp_nvfp4_ ? "FP8, the MLP NVFP4" : "FP8", ex,
-                      (double) V * E * 2 / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
+                      (double) embd_bytes_ / (double) kGiB, embd_host_ ? "RAM" : "VRAM",
                       (long long) ctx_, (unsigned long long) n_sess, kv_name(kv_));
     if (g.n_ple > 0)
         basalt::log::info("basalt gemma4", "per-layer embeddings: %d values a layer, token table %.2f GiB in %s", g.n_ple,
-                          (double) V * g.n_layers * g.n_ple * 2 / (double) kGiB, ple_host_ ? "RAM" : "VRAM");
+                          (double) ple_bytes_ / (double) kGiB, ple_host_ ? "RAM" : "VRAM");
     return {};
 }
 

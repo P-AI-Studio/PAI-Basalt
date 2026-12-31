@@ -113,7 +113,7 @@ def _vision_source_note(vc: dict) -> str:
     return ", ".join(parts)
 
 
-def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
+def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str, quant: str = "bf16") -> None:
     """The vision tower as the clip GGUF the engine's encoder reads (llama.cpp's gemma4v layout)."""
     vc = ck.config["vision_config"]
     pp = json.loads((ck.dir / "processor_config.json").read_text(encoding="utf-8")).get("image_processor", {})
@@ -148,10 +148,17 @@ def mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
     w.add("clip.vision.image_mean", [float(x) for x in pp.get("image_mean", [0.0] * 3)], "array:f32")
     w.add("clip.vision.image_std", [float(x) for x in pp.get("image_std", [1.0] * 3)], "array:f32")
 
+    qmode = quant.lower()
     def put(gname, x, ty):
         if ty == "BF16":
-            u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16
-            w.add_raw(gname, list(reversed(x.shape)), "BF16", u.astype("<u2").tobytes())
+            if qmode == "q8_0" and x.ndim == 2 and x.shape[-1] % 32 == 0:
+                import quant_codecs as QC
+                w.add_raw(gname, list(reversed(x.shape)), "Q8_0", QC.q8_0(np.ascontiguousarray(x, dtype=np.float32)))
+            elif qmode == "f16":
+                w.add_raw(gname, list(reversed(x.shape)), "F16", np.ascontiguousarray(x, dtype="<f2").tobytes())
+            else:
+                u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16
+                w.add_raw(gname, list(reversed(x.shape)), "BF16", u.astype("<u2").tobytes())
         else:
             a = np.ascontiguousarray(x, dtype="<f4")
             w.add_raw(gname, list(reversed(a.shape)), "F32", a.tobytes())
@@ -284,7 +291,7 @@ def _audio_source_note(ac: dict) -> str:
     return ", ".join(parts)
 
 
-def audio_mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
+def audio_mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str, quant: str = "bf16") -> None:
     """The audio conformer tower as a clip GGUF (llama.cpp's gemma4a layout)."""
     ac = ck.config["audio_config"]
     pfile = ck.dir / "processor_config.json"
@@ -349,10 +356,17 @@ def audio_mmproj(ck: C.Checkpoint, out: pathlib.Path, name: str) -> None:
         w.add(k, v, t)
     w.add("clip.audio.subsampling_conv_channels", channels, "array:u32")
 
+    qmode = quant.lower()
     def put(gname, x, ty):
         if ty == "BF16":
-            u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16
-            w.add_raw(gname, list(reversed(x.shape)), "BF16", u.astype("<u2").tobytes())
+            if qmode == "q8_0" and x.ndim == 2 and x.shape[-1] % 32 == 0:
+                import quant_codecs as QC
+                w.add_raw(gname, list(reversed(x.shape)), "Q8_0", QC.q8_0(np.ascontiguousarray(x, dtype=np.float32)))
+            elif qmode == "f16":
+                w.add_raw(gname, list(reversed(x.shape)), "F16", np.ascontiguousarray(x, dtype="<f2").tobytes())
+            else:
+                u = np.ascontiguousarray(x, dtype=np.float32).view(np.uint32) >> 16
+                w.add_raw(gname, list(reversed(x.shape)), "BF16", u.astype("<u2").tobytes())
         else:
             a = np.ascontiguousarray(x, dtype="<f4")
             w.add_raw(gname, list(reversed(a.shape)), "F32", a.tobytes())
