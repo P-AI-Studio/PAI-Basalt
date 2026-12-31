@@ -214,7 +214,8 @@ class Plan:
             if form == "BF16" and packed and len(shape) != 2:
                 raise S.ConvertError(f"{k}: NVFP4 codes of shape {shape}")
             if form in ("F32", "BF16") and dt != "BF16" and not (form == "BF16" and packed):
-                raise S.ConvertError(f"{k} is {dt}, expected BF16")
+                if not (form == "F32" and dt == "F32"):
+                    raise S.ConvertError(f"{k} is {dt}, expected BF16")
             if gname in self.tensors:
                 raise S.ConvertError(f"two checkpoint tensors map to {gname}")
             t = self.tensors[gname] = Tensor(gname, form, k, how, ne, ck=src_ck)
