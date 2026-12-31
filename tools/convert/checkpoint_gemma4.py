@@ -311,6 +311,26 @@ class Plan:
             raise S.ConvertError(f"{name}: a value that is not BF16")
         return (u >> 16).astype("<u2").tobytes()
 
+    def bf16_chunks(self, name, chunk_bytes: int = 32 * 1024 * 1024):
+        """Stream a BF16 tensor directly from safetensors in 32 MiB chunks without FP32 RAM blowup."""
+        t = self.tensors[name]
+        ck = t.extra.get("ck", self.ck)
+        path, off, _, _, _ = ck.t[t.src]
+        remaining = t.expected_bytes()
+        step = max(2, chunk_bytes & ~1)
+        with open(path, "rb") as f:
+            f.seek(off)
+            while remaining > 0:
+                n = min(step, remaining)
+                raw = f.read(n)
+                if len(raw) != n:
+                    raise S.ConvertError(f"{name}: unexpected EOF while streaming BF16")
+                u16 = np.frombuffer(raw, dtype="<u2")
+                if np.any((u16 & np.uint16(0x7F80)) == np.uint16(0x7F80)):
+                    raise S.ConvertError(f"{name} has a non-finite value")
+                yield raw
+                remaining -= n
+
     def chunks(self, name, pool, depth: int = 32):
         """An F8 matrix's codes, padded, in row chunks; an NVFP4 matrix's code plane in row chunks, then its scale plane."""
         t = self.tensors[name]
@@ -684,10 +704,13 @@ def build(a, Job, fingerprint, die) -> None:
             for n, info in plan.tensors.items():
                 if info.form in ("F8_E4M3", "NVFP4_PLANES"):
                     parts.append(Stream(info.expected_bytes(), plan.chunks(n, pool)))
+                elif info.form == "BF16" and info.how == "id" and info.extra.get("ck", plan.ck).t[info.src][2] == "BF16":
+                    parts.append(Stream(info.expected_bytes(), plan.bf16_chunks(n)))
                 else:
                     parts.append(plan.float_bytes(n))
                 names.append(n)
             offs = w.add_parts("gguf", parts, TENSOR_ALIGN)
+            parts.clear()
             job._report("gguf", w.entries[-1][2], time.time() - t)
             if vision:
                 mp = pathlib.Path(tmp) / "mmproj.gguf"
